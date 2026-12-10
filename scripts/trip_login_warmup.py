@@ -13,6 +13,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from hotelrate.config import get_settings
+from hotelrate.core.browser import launch_channel_kwargs
 
 
 def parse_args() -> argparse.Namespace:
@@ -47,8 +48,7 @@ async def main() -> None:
         "locale": settings.default_locale,
         "args": ["--disable-blink-features=AutomationControlled"],
     }
-    if args.channel and args.channel != "chromium":
-        launch_kwargs["channel"] = args.channel
+    launch_kwargs.update(launch_channel_kwargs(args.channel))
 
     print(f"[trip-login] user_data_dir: {user_data_dir}")
     print(f"[trip-login] open url: {args.url}")

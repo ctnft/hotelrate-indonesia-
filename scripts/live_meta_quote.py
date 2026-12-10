@@ -34,12 +34,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkout", default="", help="YYYY-MM-DD")
     parser.add_argument("--adults", type=int, default=2)
     parser.add_argument("--children", type=int, default=0)
-    parser.add_argument("--currency", default="USD")
+    defaults = get_settings()
+    parser.add_argument("--currency", default=defaults.default_currency)
+    parser.add_argument("--locale", default=defaults.default_locale)
+    parser.add_argument("--market", default=defaults.default_market)
     parser.add_argument("--platforms", default="trip,booking,google_hotels,agoda")
     parser.add_argument("--trip-url", default="")
     parser.add_argument("--booking-url", default="")
     parser.add_argument("--google-url", default="")
     parser.add_argument("--agoda-url", default="")
+    parser.add_argument("--traveloka-url", default="", help="Traveloka hotel page URL (opt-in platform)")
+    parser.add_argument("--tiket-url", default="", help="tiket.com hotel page URL (opt-in platform)")
     parser.add_argument("--probe-days", type=int, default=12)
     parser.add_argument("--probe-step", type=int, default=3)
     parser.add_argument(
@@ -76,6 +81,8 @@ def build_known_urls(args: argparse.Namespace) -> dict[str, str]:
         Platform.BOOKING.value: args.booking_url.strip(),
         Platform.GOOGLE_HOTELS.value: args.google_url.strip(),
         Platform.AGODA.value: args.agoda_url.strip(),
+        Platform.TRAVELOKA.value: args.traveloka_url.strip(),
+        Platform.TIKET.value: args.tiket_url.strip(),
     }
     valid: dict[str, str] = {}
     for platform, raw in data.items():
@@ -118,7 +125,9 @@ def build_single_request(args: argparse.Namespace) -> LiveQuoteRequest:
         checkout=date.fromisoformat(args.checkout),
         adults=args.adults,
         children=args.children,
-        currency=args.currency,
+        currency=args.currency.upper(),
+        locale=args.locale,
+        market=args.market or None,
         platforms=requested_platforms,
         known_urls=build_known_urls(args),
         probe_days_ahead=args.probe_days,
@@ -181,6 +190,8 @@ def default_platform_profile(platform: Platform) -> str:
         Platform.TRIP: "trip-profile",
         Platform.BOOKING: "booking-profile",
         Platform.AGODA: "agoda-profile",
+        Platform.TRAVELOKA: "traveloka-profile",
+        Platform.TIKET: "tiket-profile",
     }
     return str((ROOT / ".playwright" / folder_by_platform[platform]).resolve())
 
@@ -223,6 +234,8 @@ def build_runtime_settings(args: argparse.Namespace, requested_platforms: list[P
             Platform.TRIP: "playwright_user_data_dir_trip",
             Platform.BOOKING: "playwright_user_data_dir_booking",
             Platform.AGODA: "playwright_user_data_dir_agoda",
+            Platform.TRAVELOKA: "playwright_user_data_dir_traveloka",
+            Platform.TIKET: "playwright_user_data_dir_tiket",
         }
         for platform in requested_platforms:
             if platform == Platform.GOOGLE_HOTELS:

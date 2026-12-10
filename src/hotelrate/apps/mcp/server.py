@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import shutil
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from mcp.server.fastmcp import FastMCP
 
 from hotelrate.apps.mcp.preflight import check_environment
-from hotelrate.config import get_settings
+from hotelrate.config import get_settings, project_root
 from hotelrate.services import LiveQuoteService
 
 logger = logging.getLogger(__name__)
@@ -92,7 +94,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     setup.add_argument(
         "--platforms",
         nargs="*",
-        choices=["trip", "booking", "agoda"],
+        choices=["trip", "booking", "agoda", "traveloka", "tiket"],
         help="Platforms to configure (default: interactive prompt)",
     )
     setup.add_argument(
@@ -131,6 +133,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     """CLI entry point for ``hotelrate-mcp``."""
     args = _parse_args(argv)
+
+    # MCP clients (Claude Code, Claude Desktop) may start the server from any
+    # folder: work from the project folder so .env, reports/ and .playwright/
+    # resolve the same way as when run by hand.
+    root = project_root()
+    if root is not None and root.is_dir():
+        os.chdir(root)
+    # Same as scripts/live_meta_quote.py: drive Playwright with the system
+    # Node.js when available (the bundled driver can stall on Google Hotels).
+    if not os.environ.get("PLAYWRIGHT_NODEJS_PATH"):
+        node = shutil.which("node")
+        if node:
+            os.environ["PLAYWRIGHT_NODEJS_PATH"] = node
 
     if args.command == "setup":
         from hotelrate.apps.mcp.cli import run_setup

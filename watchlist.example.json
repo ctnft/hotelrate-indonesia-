@@ -1,0 +1,34 @@
+{
+  "currency": "IDR",
+  "drop_percent": 5,
+  "pause_seconds": 20,
+  "watches": [
+    {
+      "id": "mercure-ancol-des",
+      "hotel": "Mercure Convention Center Ancol",
+      "city": "Jakarta",
+      "checkin": "2026-12-18",
+      "checkout": "2026-12-23",
+      "split_nights": true,
+      "adults": 2,
+      "children": 1,
+      "child_ages": [5],
+      "target_price": 900000,
+      "target_breakfast": "any",
+      "note": "Harga per malam, termasuk pajak. split_nights = cek juga tiap malam terpisah."
+    },
+    {
+      "id": "padma-legian-30hari",
+      "hotel": "Padma Resort Legian",
+      "city": "Bali",
+      "checkin_offset_days": 30,
+      "nights": 2,
+      "adults": 2,
+      "platforms": ["booking", "agoda", "trip", "google_hotels"],
+      "target_price": 3500000,
+      "target_breakfast": "with",
+      "drop_percent": 8,
+      "note": "Tanggal bergeser: selalu 30 hari dari hari ini, menginap 2 malam."
+    }
+  ]
+}

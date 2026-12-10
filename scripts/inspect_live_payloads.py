@@ -14,14 +14,22 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from hotelrate.collectors import AgodaCollector, BookingCollector, GoogleHotelsCollector, TripCollector
+from hotelrate.collectors import (
+    AgodaCollector,
+    BookingCollector,
+    GoogleHotelsCollector,
+    TiketCollector,
+    TravelokaCollector,
+    TripCollector,
+)
 from hotelrate.config import get_settings
+from hotelrate.core.browser import launch_channel_kwargs
 from hotelrate.schemas import SearchRequest
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Inspect captured live JSON payloads by platform")
-    parser.add_argument("--platform", required=True, choices=["trip", "booking", "google_hotels", "agoda"])
+    parser.add_argument("--platform", required=True, choices=["trip", "booking", "google_hotels", "agoda", "traveloka", "tiket"])
     parser.add_argument("--platform-hotel-id", required=True)
     parser.add_argument("--platform-url", default=None)
     parser.add_argument("--checkin", default=None, help="YYYY-MM-DD")
@@ -41,6 +49,8 @@ def collector_factory(platform: str):
         "booking": BookingCollector,
         "google_hotels": GoogleHotelsCollector,
         "agoda": AgodaCollector,
+        "traveloka": TravelokaCollector,
+        "tiket": TiketCollector,
     }
     return mapping[platform]
 
@@ -82,7 +92,10 @@ async def main() -> None:
         url = collector._build_search_url(request)
 
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=not args.headed)
+        browser = await pw.chromium.launch(
+            headless=not args.headed,
+            **launch_channel_kwargs(settings.playwright_browser_channel),
+        )
         context = await browser.new_context(locale="en-US")
         page = await context.new_page()
 

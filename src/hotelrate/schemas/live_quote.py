@@ -50,6 +50,21 @@ class LiveOffer(BaseModel):
     cancellation_policy: str | None = None
     source_url: str | None = None
     mode: str = "parsed"
+    taxes_included: bool | None = Field(
+        default=None, description="True if final_price includes taxes & fees; None if unknown."
+    )
+    price_basis: str = Field(
+        default="unknown", description="per_night | total_stay | unknown (what final_price covers)."
+    )
+    nights: int = 1
+    # Meta-search rows (Google Hotels): the booking site selling this price,
+    # e.g. supplier="tiket.com", supplier_id="tiket". None for direct crawls.
+    supplier: str | None = None
+    supplier_id: str | None = None
+    price_per_night: Decimal | None = Field(
+        default=None,
+        description="Per-room per-night price; None if the basis is unknown for a multi-night stay.",
+    )
 
 
 class LiveAttempt(BaseModel):

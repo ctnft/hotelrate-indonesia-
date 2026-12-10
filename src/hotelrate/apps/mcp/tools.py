@@ -14,6 +14,7 @@ from typing import Any
 from mcp.server.fastmcp import Context, FastMCP
 
 from hotelrate.config import Settings
+from hotelrate.core.browser import browser_label, normalize_channel
 from hotelrate.schemas import (
     BatchQuoteRequest,
     LiveQuoteRequest,
@@ -137,15 +138,21 @@ def register_tools(mcp: FastMCP) -> None:
         city: str = "",
         adults: int = 2,
         children: int = 0,
-        currency: str = "USD",
+        currency: str | None = None,
         platforms: list[str] | None = None,
-        locale: str = "en-US",
+        locale: str | None = None,
     ) -> dict[str, Any]:
         """Get real-time hotel prices from multiple OTA platforms.
 
         Queries Trip.com, Booking.com, Agoda, and/or Google Hotels for current
         room rates. Returns structured price data including room names, prices,
         taxes, meal plans, and cancellation policies.
+
+        Google Hotels returns one offer per booking site (supplier / supplier_id,
+        e.g. "tiket.com", "Traveloka", "Hotels.com"): use it to compare sites
+        that are not crawled directly. "traveloka" and "tiket" are direct crawls
+        behind bot checks: only run when named, and need a one-time manual check
+        (python scripts/platform_login_warmup.py --platform tiket).
 
         Args:
             hotel_name: Hotel name to search for (e.g. "Park Hyatt Tokyo")
@@ -154,10 +161,14 @@ def register_tools(mcp: FastMCP) -> None:
             city: City name to help URL discovery (e.g. "Tokyo")
             adults: Number of adults (1-8, default: 2)
             children: Number of children (0-6, default: 0)
-            currency: ISO 4217 currency code (default: "USD")
+            currency: ISO 4217 currency code, e.g. "IDR" (default: DEFAULT_CURRENCY from .env)
             platforms: List of platforms to query. Options: "trip", "booking",
-                      "agoda", "google_hotels". Default: all enabled platforms.
-            locale: BCP 47 locale (default: "en-US")
+                      "agoda", "google_hotels", "traveloka", "tiket".
+                      Default: all except the opt-in "traveloka" and "tiket".
+            locale: BCP 47 locale, e.g. "id-ID" (default: DEFAULT_LOCALE from .env)
+
+        Each offer has final_price, taxes_included (true/false/null = unknown),
+        price_basis (per_night / total_stay / unknown) and price_per_night.
         """
         service: LiveQuoteService = ctx.request_context.lifespan_context["service"]
         settings: Settings = ctx.request_context.lifespan_context["settings"]
@@ -188,9 +199,10 @@ def register_tools(mcp: FastMCP) -> None:
             checkout=co,
             adults=adults,
             children=children,
-            currency=currency,
+            currency=(currency or settings.default_currency).upper(),
             platforms=platform_list,
-            locale=locale,
+            locale=locale or settings.default_locale,
+            market=settings.default_market or None,
         )
 
         progress_cb = _build_progress_bridge(ctx)
@@ -248,9 +260,10 @@ def register_tools(mcp: FastMCP) -> None:
                     checkout=co,
                     adults=entry.get("adults", 2),
                     children=entry.get("children", 0),
-                    currency=entry.get("currency", "USD"),
+                    currency=str(entry.get("currency") or settings.default_currency).upper(),
                     platforms=platform_list,
-                    locale=entry.get("locale", "en-US"),
+                    locale=entry.get("locale") or settings.default_locale,
+                    market=entry.get("market") or settings.default_market or None,
                 )
             )
 
@@ -277,9 +290,16 @@ def register_tools(mcp: FastMCP) -> None:
                     "booking": "Booking.com",
                     "agoda": "Agoda",
                     "google_hotels": "Google Hotels",
+                    "traveloka": "Traveloka",
+                    "tiket": "tiket.com",
                 }.get(p.value, p.value),
                 "enabled": True,
             }
+            if p in LiveQuoteService.OPT_IN_PLATFORMS:
+                info["note"] = (
+                    "Opt-in: crawled only when named in platforms. Needs a one-time bot check "
+                    f"in the browser: python scripts/platform_login_warmup.py --platform {p.value}"
+                )
             if p == Platform.GOOGLE_HOTELS and settings.google_skip:
                 info["enabled"] = False
                 info["note"] = "Skipped by default (GOOGLE_SKIP=true). Pass platforms=['google_hotels'] to force."
@@ -288,8 +308,9 @@ def register_tools(mcp: FastMCP) -> None:
         return {
             "platforms": platforms,
             "demo_mode": settings.demo_mode,
-            "default_currency": "USD",
+            "default_currency": settings.default_currency,
             "default_locale": settings.default_locale,
+            "private_mode": settings.browser_private_mode,
         }
 
     @mcp.tool()
@@ -315,10 +336,11 @@ def register_tools(mcp: FastMCP) -> None:
             import importlib.util
 
             playwright_ok = importlib.util.find_spec("playwright") is not None
-            browser_target = settings.playwright_browser_channel.strip() or "chromium"
+            browser_target = normalize_channel(settings.playwright_browser_channel)
             if playwright_ok:
                 playwright_note = (
-                    f"channel={settings.playwright_browser_channel}, headless={settings.headless}"
+                    f"channel={browser_target} ({browser_label(browser_target)}), "
+                    f"headless={settings.headless}"
                 )
             else:
                 playwright_note = (
@@ -327,7 +349,7 @@ def register_tools(mcp: FastMCP) -> None:
                 )
         except Exception:
             playwright_ok = False
-            browser_target = settings.playwright_browser_channel.strip() or "chromium"
+            browser_target = normalize_channel(settings.playwright_browser_channel)
             playwright_note = (
                 "playwright not installed — "
                 f"run: pip install playwright && playwright install {browser_target}"

@@ -19,6 +19,12 @@ from pathlib import Path
 from typing import Any
 
 from hotelrate.config import Settings
+from hotelrate.core.browser import (
+    browser_label,
+    find_system_browser,
+    is_known_system_channel,
+    normalize_channel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +34,7 @@ _CHROMIUM_CACHE = Path.home() / ".cache" / "ms-playwright"
 
 
 def _browser_install_target(settings: Settings) -> str:
-    channel = settings.playwright_browser_channel.strip().lower()
-    return channel or "chromium"
+    return normalize_channel(settings.playwright_browser_channel)
 
 
 def _browser_install_command(settings: Settings) -> str:
@@ -49,7 +54,11 @@ def _check_playwright_package(settings: Settings) -> dict[str, Any] | None:
             "Playwright Python package is not installed. "
             "Live mode requires it to launch browsers."
         ),
-        "fix_command": f"pip install playwright && {_browser_install_command(settings)}",
+        "fix_command": (
+            f"pip install playwright && {_browser_install_command(settings)}"
+            if _browser_install_target(settings) == "chromium"
+            else "pip install playwright"
+        ),
     }
 
 
@@ -79,6 +88,27 @@ def _check_chromium_binary(settings: Settings) -> dict[str, Any] | None:
             "Live mode needs it for Playwright crawls."
         ),
         "fix_command": _browser_install_command(settings),
+    }
+
+
+def _check_system_browser(settings: Settings) -> dict[str, Any] | None:
+    """Check that a system browser channel (msedge / chrome) is installed."""
+    channel = _browser_install_target(settings)
+    if not is_known_system_channel(channel):
+        return None
+    if find_system_browser(channel) is not None:
+        return None
+
+    level = "info" if settings.demo_mode else "error"
+    label = browser_label(channel)
+    return {
+        "check": "browser_binary",
+        "level": level,
+        "message": (
+            f"{label} (PLAYWRIGHT_BROWSER_CHANNEL={channel}) was not found. "
+            "Live mode needs it for Playwright crawls."
+        ),
+        "fix_command": f"install {label}, or run: {_browser_install_command(settings)}",
     }
 
 
@@ -114,6 +144,7 @@ def check_environment(settings: Settings) -> list[dict[str, Any]]:
     for check_fn in (
         lambda: _check_playwright_package(settings),
         lambda: _check_chromium_binary(settings),
+        lambda: _check_system_browser(settings),
         _check_dotenv,
     ):
         issue = check_fn()

@@ -7,10 +7,12 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
 from hotelrate.collectors.base import BaseCollector
-from hotelrate.core.market_locale import google_hl_gl
+from hotelrate.core.market_locale import google_hl_gl, google_travel_ts
+from hotelrate.core.money import parse_money
 from hotelrate.schemas import Platform, RawRateOffer, SearchRequest
 
 
@@ -77,9 +79,11 @@ class GoogleHotelsCollector(BaseCollector):
                     url=url,
                     response_patterns=self.RESPONSE_PATTERNS,
                     settle_ms=4500,
-                    after_load=lambda p: self._after_load_interactions(p, request=request),
+                    after_load=lambda p: self._after_load_entry(p, request=request),
                 )
-                offers = self._parse_structured_offers(request=request, payloads=payloads)
+                offers = await self._parse_offer_rows(page=page, request=request)
+                if not offers:
+                    offers = self._parse_structured_offers(request=request, payloads=payloads)
                 if not offers:
                     offers = await self._parse_script_json_offers(page=page, request=request)
                 if not offers:
@@ -122,6 +126,7 @@ class GoogleHotelsCollector(BaseCollector):
                         self.logger.info("google debug: saved page HTML to %s", path)
                     except Exception as e:
                         self.logger.debug("google debug save failed: %s", e)
+                await self.finish_page(page, offers, request)
                 self.logger.info(
                     "google hotels crawl url=%s payloads=%d offers=%d",
                     url,
@@ -237,6 +242,9 @@ class GoogleHotelsCollector(BaseCollector):
             "children": request.children,
             "hl": hl,
             "gl": gl,
+            "curr": request.currency.upper(),
+            # Google ignores checkin/checkout keys; the dates only apply via ts.
+            "ts": google_travel_ts(request.checkin, request.checkout, request.currency),
         }
 
         if request.platform_url:
@@ -595,6 +603,198 @@ class GoogleHotelsCollector(BaseCollector):
             )
             if len(offers) >= 15:
                 break
+        return offers
+
+    # ---- Hotel price panel ("Harga" / "Prices" tab) --------------------------------
+    # Google lists one row per booking site (OTA) on the hotel's Prices tab. These
+    # selectors use Google's data attributes and ARIA roles, not the UI language.
+    MORE_OPTIONS_RE = re.compile(
+        r"opsi lainnya|lebih banyak opsi|more options|view more|more prices|更多选项|查看更多",
+        re.IGNORECASE,
+    )
+    CARD_TITLES_JS = r"""() => [...document.querySelectorAll('h2')].map(h => (h.innerText || '').trim())"""
+    OFFER_ROWS_JS = r"""() => {
+      // Each row holds one price/caption variant per display mode; only the
+      // active one is not display:none (rows can be off-screen, so no rect check).
+      const visible = (el) => !!el && getComputedStyle(el).display !== 'none';
+      const modeButton = [...document.querySelectorAll('button, [role=button], [role=combobox]')]
+        .map((e) => (e.innerText || '').trim())
+        .find((t) => t.length < 40 && /per malam|menginap|per night|nightly|total stay/i.test(t));
+      const leaves = (box) => box
+        ? [...box.querySelectorAll('span')].filter((s) => s.children.length === 0)
+        : [];
+      const heading = document.querySelector('h1');
+      const rows = [];
+      for (const a of document.querySelectorAll('a[href]')) {
+        const supplier = a.querySelector('[data-click-type="268"]');
+        if (!supplier) continue;
+        const prices = leaves(a.querySelector('[data-click-type="270"]')).filter((s) => /\d/.test(s.textContent));
+        const price = prices.find(visible) || prices[0];
+        const captions = leaves(a.querySelector('[data-click-type^="271"]')).filter(visible);
+        rows.push({
+          supplier: (supplier.textContent || '').trim(),
+          price: price ? price.textContent : '',
+          caption: captions.map((c) => (c.textContent || '').trim()).filter(Boolean).join(' | '),
+          href: a.href,
+          text: (a.innerText || '').replace(/\s+/g, ' ').slice(0, 300),
+          hotel: heading ? (heading.innerText || '').trim() : '',
+          mode: modeButton || '',
+        });
+      }
+      return rows;
+    }"""
+
+    @staticmethod
+    def _name_tokens(value: str) -> set[str]:
+        return {tok for tok in re.findall(r"[a-z0-9]+", value.lower()) if len(tok) > 1}
+
+    @classmethod
+    def _best_card_index(cls, titles: list[str], hotel_name: str) -> int | None:
+        """Index of the hotel card whose title best matches ``hotel_name`` (or None)."""
+        wanted = cls._name_tokens(hotel_name)
+        if not wanted:
+            return None
+        best_index, best_score = None, 0.0
+        for index, title in enumerate(titles):
+            tokens = cls._name_tokens(title)
+            if not tokens:
+                continue
+            overlap = len(wanted & tokens)
+            score = overlap / max(len(wanted), len(tokens))
+            if score > best_score:
+                best_index, best_score = index, score
+        return best_index if best_score >= 0.5 else None
+
+    async def _after_load_entry(self, page, request: SearchRequest | None = None) -> None:
+        opened = False
+        if request is not None:
+            try:
+                opened = await self._open_hotel_prices(page, request)
+            except PlaywrightError as exc:
+                self.logger.debug("google price panel failed: %s", exc)
+        if not opened:
+            await self._after_load_interactions(page, request=request)
+
+    async def _open_hotel_prices(self, page, request: SearchRequest) -> bool:
+        """Open the requested hotel's Prices tab with every booking site listed."""
+        hotel_name = (request.platform_hotel_id or "").replace("+", " ").strip()
+        try:
+            await page.wait_for_selector("h1, h2", timeout=15000)
+        except PlaywrightError:
+            return False
+
+        prices_tab = page.locator("[role=tab][aria-controls=prices]").first
+        if await prices_tab.count() == 0:
+            # Search results list: open the card that matches the hotel name.
+            titles = await page.evaluate(self.CARD_TITLES_JS)
+            index = self._best_card_index(titles if isinstance(titles, list) else [], hotel_name)
+            if index is None:
+                self.logger.info("google: no result card matches %r", hotel_name)
+                return False
+            card = page.locator("h2").nth(index)
+            await card.scroll_into_view_if_needed(timeout=5000)
+            await card.click(timeout=5000)
+            try:
+                await prices_tab.wait_for(state="visible", timeout=10000)
+            except PlaywrightError:
+                return False
+
+        await prices_tab.click(timeout=5000)
+        await page.wait_for_timeout(2500)
+        more = page.locator("button, [role=button]").filter(has_text=self.MORE_OPTIONS_RE)
+        for _ in range(2):
+            visible = more.locator("visible=true")
+            if await visible.count() == 0:
+                break
+            try:
+                await visible.last.click(timeout=4000)
+            except PlaywrightError:
+                break
+            await page.wait_for_timeout(2500)
+        return True
+
+    @staticmethod
+    def google_price_semantics(caption: str) -> tuple[str, bool | None]:
+        """Map Google's price caption to (price_basis, taxes_included).
+
+        Examples: "Total per malam" / "Harga per malam termasuk pajak + biaya" ->
+        per night incl. taxes; "Total menginap ..." -> total stay.
+        """
+        text = (caption or "").lower()
+        if not text:
+            return "unknown", None
+        taxes: bool | None = None
+        if re.search(r"tidak termasuk|belum termasuk|excl|before tax|tanpa pajak", text):
+            taxes = False
+        elif re.search(r"termasuk pajak|incl|with tax|total", text):
+            taxes = True
+        if re.search(r"per malam|per night|/malam|nightly", text):
+            basis = "per_night"
+        elif re.search(r"total menginap|total stay|for \d+ nights|untuk \d+ malam", text):
+            basis = "total_stay"
+        else:
+            basis = "unknown"
+        return basis, taxes
+
+    async def _parse_offer_rows(self, *, page, request: SearchRequest) -> list[RawRateOffer]:
+        try:
+            rows = await page.evaluate(self.OFFER_ROWS_JS)
+        except PlaywrightError as exc:
+            self.logger.debug("google offer rows failed: %s", exc)
+            return []
+        return self.offers_from_rows(rows if isinstance(rows, list) else [], request)
+
+    def offers_from_rows(self, rows: list[dict[str, Any]], request: SearchRequest) -> list[RawRateOffer]:
+        """One offer per booking site: its lowest price on the Prices tab."""
+        best: dict[str, tuple[Decimal, dict[str, Any]]] = {}
+        low, high = self._resolve_price_bounds(request.currency, None, None)
+        for row in rows:
+            supplier = str(row.get("supplier", "")).strip()
+            if not supplier:
+                continue
+            raw_price = str(row.get("price", "")) or str(row.get("text", ""))
+            match = re.search(r"\d[\d.,   ]*", raw_price)
+            amount = parse_money(match.group(0).strip(), request.currency) if match else None
+            if amount is None or not (low <= amount <= high):
+                continue
+            key = supplier_id(supplier)
+            if re.search(r"situs resmi|official site|official website", str(row.get("text", "")), re.IGNORECASE):
+                key = "official"
+            if key not in best or amount < best[key][0]:
+                best[key] = (amount, row)
+
+        offers: list[RawRateOffer] = []
+        for key, (amount, row) in sorted(best.items(), key=lambda item: item[1][0]):
+            caption = str(row.get("caption", "")) or str(row.get("mode", ""))
+            basis, taxes = self.google_price_semantics(caption)
+            supplier = str(row.get("supplier", "")).strip()
+            offers.append(
+                RawRateOffer(
+                    platform=self.platform,
+                    platform_hotel_id=request.platform_hotel_id,
+                    room_name=supplier[:255],
+                    meal_plan=None,
+                    cancellation_policy=None,
+                    currency=request.currency.upper(),
+                    base_price=amount,
+                    tax_fee=Decimal(0),
+                    final_price=amount,
+                    checkin=request.checkin,
+                    checkout=request.checkout,
+                    adults=request.adults,
+                    children=request.children,
+                    source_url=str(row.get("href") or request.platform_url),
+                    taxes_included=taxes,
+                    price_basis=basis,
+                    raw_payload={
+                        "mode": "google_offer_row",
+                        "supplier": supplier,
+                        "supplier_id": key,
+                        "caption": caption[:200],
+                        "google_hotel_name": str(row.get("hotel", ""))[:200],
+                    },
+                )
+            )
         return offers
 
     async def _after_load_interactions(self, page, request: SearchRequest | None = None) -> None:
@@ -1096,3 +1296,28 @@ class GoogleHotelsCollector(BaseCollector):
                 )
             )
         return offers
+
+
+# Booking-site names as Google shows them -> stable ids (matching Platform values
+# where this repo also has a direct collector).
+_SUPPLIER_IDS: tuple[tuple[str, str], ...] = (
+    ("booking.com", "booking"),
+    ("agoda", "agoda"),
+    ("trip.com", "trip"),
+    ("tiket.com", "tiket"),
+    ("traveloka", "traveloka"),
+    ("expedia", "expedia"),
+    ("hotels.com", "hotels_com"),
+    ("situs resmi", "official"),
+    ("official", "official"),
+)
+
+
+def supplier_id(name: str) -> str:
+    """Normalize a Google booking-site label ("Booking.com", "tiket.com", ...) to an id."""
+    lower = (name or "").strip().lower()
+    for needle, ident in _SUPPLIER_IDS:
+        # Whole-word match: "BusinessHotels.com" is not "Hotels.com".
+        if re.search(rf"(?<![a-z0-9]){re.escape(needle)}", lower):
+            return ident
+    return re.sub(r"[^a-z0-9]+", "_", lower).strip("_") or "unknown"

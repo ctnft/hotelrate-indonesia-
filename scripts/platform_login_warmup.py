@@ -13,6 +13,7 @@ if str(SRC) not in sys.path:
 from playwright.async_api import async_playwright
 
 from hotelrate.config import get_settings
+from hotelrate.core.browser import launch_channel_kwargs, warmup_launch_args
 
 
 DEFAULT_URLS = {
@@ -20,6 +21,9 @@ DEFAULT_URLS = {
     "booking": "https://account.booking.com/sign-in",
     "agoda": "https://www.agoda.com/",
     "google_hotels": "https://www.google.com/travel/search",
+    # Bot check (Cloudflare / DataDome): open any hotel page and tick the box.
+    "traveloka": "https://www.traveloka.com/id-id/hotel",
+    "tiket": "https://www.tiket.com/id-id/hotel",
 }
 
 
@@ -41,6 +45,8 @@ def _default_profile_dir(platform: str) -> str:
         "booking": settings.playwright_user_data_dir_booking.strip(),
         "agoda": settings.playwright_user_data_dir_agoda.strip(),
         "google_hotels": settings.playwright_user_data_dir_google_hotels.strip(),
+        "traveloka": settings.playwright_user_data_dir_traveloka.strip(),
+        "tiket": settings.playwright_user_data_dir_tiket.strip(),
     }
     if platform_dirs.get(platform):
         return platform_dirs[platform]
@@ -60,15 +66,16 @@ async def main() -> None:
     launch_kwargs: dict[str, object] = {
         "headless": False,
         "locale": settings.default_locale,
-        "args": ["--disable-blink-features=AutomationControlled"],
+        "args": warmup_launch_args(args.platform),
     }
-    if args.channel and args.channel != "chromium":
-        launch_kwargs["channel"] = args.channel
+    launch_kwargs.update(launch_channel_kwargs(args.channel))
+    if settings.default_timezone.strip():
+        launch_kwargs["timezone_id"] = settings.default_timezone.strip()
 
     print(f"[warmup] platform={args.platform}")
     print(f"[warmup] user_data_dir={profile}")
     print(f"[warmup] open url={url}")
-    print("[warmup] Complete login manually, then close browser or wait for timeout.")
+    print("[warmup] Complete login / the bot check manually, then close browser or wait for timeout.")
 
     async with async_playwright() as pw:
         context = await pw.chromium.launch_persistent_context(str(profile), **launch_kwargs)

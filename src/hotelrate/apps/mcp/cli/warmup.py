@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from hotelrate.config import Settings
+from hotelrate.core.browser import browser_label, launch_channel_kwargs, warmup_launch_args
 
 # ── Platform metadata ─────────────────────────────────────────────────
 
@@ -19,16 +20,21 @@ PLATFORM_LOGIN_URLS: dict[str, str] = {
     "trip": "https://www.trip.com/account/signin",
     "booking": "https://account.booking.com/sign-in",
     "agoda": "https://www.agoda.com/",
+    # Bot check (Cloudflare / DataDome): open any hotel page and tick the box.
+    "traveloka": "https://www.traveloka.com/id-id/hotel",
+    "tiket": "https://www.tiket.com/id-id/hotel",
 }
 
 PLATFORM_LABELS: dict[str, str] = {
     "trip": "Trip.com",
     "booking": "Booking.com",
     "agoda": "Agoda",
+    "traveloka": "Traveloka",
+    "tiket": "tiket.com",
 }
 
-# All three require manual login for full functionality.
-PLATFORM_LOGIN_REQUIRED: list[str] = ["trip", "booking", "agoda"]
+# Login (or a one-time bot check) improves results on these platforms.
+PLATFORM_LOGIN_REQUIRED: list[str] = ["trip", "booking", "agoda", "traveloka", "tiket"]
 
 
 def resolve_profile_dir(platform: str, settings: Settings) -> Path:
@@ -44,6 +50,8 @@ def resolve_profile_dir(platform: str, settings: Settings) -> Path:
         "booking": settings.playwright_user_data_dir_booking.strip(),
         "agoda": settings.playwright_user_data_dir_agoda.strip(),
         "google_hotels": settings.playwright_user_data_dir_google_hotels.strip(),
+        "traveloka": settings.playwright_user_data_dir_traveloka.strip(),
+        "tiket": settings.playwright_user_data_dir_tiket.strip(),
     }
     value = platform_dirs.get(platform, "")
     if value:
@@ -91,17 +99,20 @@ async def open_login_browser(
     launch_kwargs: dict[str, object] = {
         "headless": False,
         "locale": settings.default_locale,
-        "args": ["--disable-blink-features=AutomationControlled"],
+        "args": warmup_launch_args(platform),
     }
-    channel = settings.playwright_browser_channel.strip().lower()
-    if channel and channel != "chromium":
-        launch_kwargs["channel"] = channel
+    launch_kwargs.update(launch_channel_kwargs(settings.playwright_browser_channel))
+    if settings.default_timezone.strip():
+        launch_kwargs["timezone_id"] = settings.default_timezone.strip()
 
     def _emit(msg: str) -> None:
         if on_status:
             on_status(msg)
 
-    _emit(f"Opening browser for {PLATFORM_LABELS.get(platform, platform)}...")
+    _emit(
+        f"Opening {browser_label(settings.playwright_browser_channel)} "
+        f"for {PLATFORM_LABELS.get(platform, platform)}..."
+    )
     _emit(f"Profile: {profile}")
     _emit(f"URL: {target_url}")
     _emit("Complete login manually, then close the browser window.")

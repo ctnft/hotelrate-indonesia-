@@ -6,6 +6,7 @@ from decimal import Decimal
 from playwright.async_api import async_playwright
 
 from hotelrate.collectors.base import BaseCollector
+from hotelrate.core.money import parse_money, price_semantics_from_text
 from hotelrate.core.market_locale import agoda_locale_path_prefix, agoda_should_prepend_locale_prefix
 from hotelrate.schemas import Platform, RawRateOffer, SearchRequest
 
@@ -69,6 +70,8 @@ class AgodaCollector(BaseCollector):
                     offers = await self._parse_html_prices(page=page, request=request)
                 if not offers and not sold_out_detected:
                     offers = await self.parse_text_price_fallback(page=page, request=request, max_offers=6)
+                if not sold_out_detected:
+                    await self.finish_page(page, offers, request)
 
                 self.logger.info(
                     "agoda crawl url=%s payloads=%d offers=%d",
@@ -106,13 +109,13 @@ class AgodaCollector(BaseCollector):
 
         return room_grid_sold_out or below_fold_sold_out
 
-    def _extract_price_from_text(self, value: str) -> Decimal | None:
+    def _extract_price_from_text(self, value: str, currency: str = "") -> Decimal | None:
         if not value:
             return None
-        match = re.search(r"(\d+(?:[\.,]\d+)?)", value.replace(",", ""))
+        match = re.search(r"\d[\d.,\u00a0 ]*", value)
         if not match:
             return None
-        return self._to_decimal(match.group(1))
+        return parse_money(match.group(0).strip(), currency)
 
     def _build_search_url(self, request: SearchRequest) -> str:
         query = {
@@ -207,8 +210,13 @@ class AgodaCollector(BaseCollector):
                         if not isinstance(price_block, dict):
                             continue
 
-                        final_price = self._extract_decimal_path(price_block, ("final", "amount"))
-                        base_price = self._extract_decimal_path(price_block, ("sell", "amount"))
+                        # amountNumber is numeric; "amount" is a display string ("2.475.000").
+                        final_price = self._extract_decimal_path(
+                            price_block, ("final", "amountNumber")
+                        ) or self._money_path(price_block, ("final", "amount"), request.currency)
+                        base_price = self._extract_decimal_path(
+                            price_block, ("sell", "amountNumber")
+                        ) or self._money_path(price_block, ("sell", "amount"), request.currency)
                         if base_price is None:
                             base_price = final_price
                         tax_fee = Decimal("0")
@@ -230,6 +238,11 @@ class AgodaCollector(BaseCollector):
                             offer,
                             ("cancellationPolicyText", "cancellationPolicy", "cancellationType"),
                         )
+                        # e.g. ["Per malam tidak termasuk pajak dan biaya lainnya"]
+                        caption = " ".join(
+                            str(item) for item in (price_block.get("priceInfo") or []) if item
+                        )
+                        basis, taxes = price_semantics_from_text(caption)
                         dedupe = (room_name.strip().lower(), f"{final_price:.2f}", currency)
                         if dedupe in seen:
                             continue
@@ -252,12 +265,15 @@ class AgodaCollector(BaseCollector):
                                 source_url=str(payload.get("url", "")) or request.platform_url,
                                 raw_payload={
                                     "mode": "room_grid_offer",
+                                    "price_caption": caption[:200],
                                     "urgency_message": self._extract_text(
                                         offer,
                                         ("urgencyMessage",),
                                     )
                                     or self._extract_text(offer.get("urgencyMessage", {}), ("text",)),
                                 },
+                                price_basis=basis or "unknown",
+                                taxes_included=taxes,
                             )
                         )
                         if len(offers) >= 25:
@@ -424,6 +440,14 @@ class AgodaCollector(BaseCollector):
                 )
             )
         return offers
+
+    def _money_path(self, data: dict, keys: tuple[str, ...], currency: str) -> Decimal | None:
+        current = data
+        for key in keys:
+            if not isinstance(current, dict):
+                return None
+            current = current.get(key)
+        return parse_money(current, currency)
 
     def _extract_decimal_path(self, data: dict, keys: tuple[str, ...]) -> Decimal | None:
         current = data

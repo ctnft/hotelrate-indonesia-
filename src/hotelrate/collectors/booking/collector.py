@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal
+from typing import ClassVar
 from urllib.parse import parse_qs, parse_qsl, unquote, urlparse
 
 from playwright.async_api import async_playwright
 
 from hotelrate.collectors.base import BaseCollector
 from hotelrate.core.market_locale import booking_lang_param
+from hotelrate.core.money import parse_money, price_semantics_from_text
 from hotelrate.schemas import Platform, RawRateOffer, SearchRequest
 
 
@@ -31,6 +33,13 @@ class BookingCollector(BaseCollector):
         "utm_campaign",
         "from",
         "source",
+    )
+
+    # Room-table modes whose price is the whole stay (the URL asks sb_price_type=total).
+    TOTAL_STAY_MODES: ClassVar[tuple[str, ...]] = (
+        "booking_env",
+        "dom_room_table",
+        "dom_room_table_url_price",
     )
 
     async def fetch_rates(self, request: SearchRequest) -> list[RawRateOffer]:
@@ -72,6 +81,10 @@ class BookingCollector(BaseCollector):
                     raise RuntimeError(
                         "booking consent gate blocked; run scripts/platform_login_warmup.py --platform booking"
                     )
+                await self.finish_page(page, offers, request)
+                offers = self.annotate_price_semantics(
+                    offers, await self._price_semantics_for_page(page)
+                )
                 self.logger.info(
                     "booking crawl url=%s payloads=%d offers=%d",
                     url,
@@ -81,6 +94,24 @@ class BookingCollector(BaseCollector):
             finally:
                 await self.close_playwright_context(browser=browser, context=context)
         return offers
+
+    async def _price_semantics_for_page(self, page) -> dict[str, tuple[str, bool | None]]:
+        """Read the room table's tax caption, e.g. "Termasuk pajak dan biaya lainnya"."""
+        taxes: bool | None = None
+        try:
+            captions = await page.eval_on_selector_all(
+                "#hprt-table td, [data-testid='availability-rate-information'], "
+                ".prd-taxes-and-fees-under-price",
+                "nodes => nodes.slice(0, 60).map(n => (n.innerText || '').slice(0, 200))",
+            )
+            for caption in captions or []:
+                _, found = price_semantics_from_text(str(caption))
+                if found is not None:
+                    taxes = found
+                    break
+        except Exception as exc:
+            self.logger.debug("booking tax caption lookup failed: %s", exc)
+        return {mode: ("total_stay", taxes) for mode in self.TOTAL_STAY_MODES}
 
     def _filter_text_fallback_outliers(self, offers: list[RawRateOffer]) -> list[RawRateOffer]:
         if not offers:
@@ -315,7 +346,7 @@ class BookingCollector(BaseCollector):
             () => {
               const rows = [];
               const tableRows = Array.from(document.querySelectorAll('#maxotelRoomArea tr'));
-              const priceRe = /(?:US\\$|\\$|USD)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)/i;
+              const priceRe = /(?:US\\$|\\$|USD|Rp\\.?|IDR)\\s*([0-9][0-9.,\\u00a0 ]*[0-9])/i;
               for (const row of tableRows) {
                 const roomNode = row.querySelector("[data-testid='rt-name-link']");
                 const roomName = (roomNode?.textContent || '').trim();
@@ -346,7 +377,7 @@ class BookingCollector(BaseCollector):
             if not room_name:
                 continue
 
-            row_price = self._to_decimal(row.get("price"))
+            row_price = parse_money(row.get("price"), request.currency)
             amount = row_price or default_price
             if amount is None or amount <= Decimal("0"):
                 continue

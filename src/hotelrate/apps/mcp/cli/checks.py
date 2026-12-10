@@ -15,6 +15,15 @@ from pathlib import Path
 from typing import Any
 
 from hotelrate.config import Settings
+from hotelrate.core.browser import (
+    browser_label,
+    find_system_browser,
+    is_bundled_channel,
+    is_known_system_channel,
+    launch_channel_kwargs,
+    normalize_channel,
+    uses_saved_profile,
+)
 
 # Where ``playwright install chromium`` puts its binary (macOS / Linux default).
 _CHROMIUM_CACHE = Path.home() / ".cache" / "ms-playwright"
@@ -24,7 +33,9 @@ _PROJECT_ROOT = Path.cwd()
 
 # Platforms that require manual login for session persistence.
 PLATFORMS_LOGIN_REQUIRED: list[str] = ["trip", "booking", "agoda"]
-ALL_PLATFORMS: list[str] = ["trip", "booking", "agoda", "google_hotels"]
+# Opt-in sites behind a bot check: a profile is needed only if you use them.
+PLATFORMS_MANUAL_CHECK: list[str] = ["traveloka", "tiket"]
+ALL_PLATFORMS: list[str] = ["trip", "booking", "agoda", "google_hotels", "traveloka", "tiket"]
 
 
 @dataclass
@@ -82,17 +93,39 @@ def check_playwright_package() -> CheckResult:
 
 
 def check_browser_binary(settings: Settings) -> CheckResult:
-    """Check whether the Playwright-managed browser binary is on disk."""
-    channel = settings.playwright_browser_channel.strip().lower()
-    target = channel or "chromium"
+    """Check that the browser selected by ``PLAYWRIGHT_BROWSER_CHANNEL`` is available.
 
-    # Non-chromium channel (e.g. "chrome") — assumed installed by user.
-    if target != "chromium":
+    System channels (``msedge``, ``chrome``) are looked up in their standard
+    install locations; ``chromium`` is looked up in Playwright's browser cache.
+    """
+    target = normalize_channel(settings.playwright_browser_channel)
+
+    if not is_bundled_channel(target):
+        label = browser_label(target)
+        if not is_known_system_channel(target):
+            return CheckResult(
+                name="browser_binary",
+                label="Browser",
+                level="warning",
+                message=f"channel={target} (unknown channel, cannot verify install)",
+                metadata={"channel": target},
+            )
+        path = find_system_browser(target)
+        if path is not None:
+            return CheckResult(
+                name="browser_binary",
+                label=label,
+                level="ok",
+                message=f"channel={target} ({path})",
+                metadata={"channel": target, "path": str(path)},
+            )
         return CheckResult(
             name="browser_binary",
-            label="Browser binary",
-            level="ok",
-            message=f"channel={target} (system)",
+            label=label,
+            level="error",
+            message=f"channel={target} — not found in the standard install locations",
+            fix_command=f"install {label}, or run: playwright install {target} (may need admin)",
+            metadata={"channel": target},
         )
 
     # Playwright not installed → skip (the package check already covers it).
@@ -178,6 +211,8 @@ def _resolve_profile_dir(platform: str, settings: Settings) -> Path:
         "booking": settings.playwright_user_data_dir_booking.strip(),
         "agoda": settings.playwright_user_data_dir_agoda.strip(),
         "google_hotels": settings.playwright_user_data_dir_google_hotels.strip(),
+        "traveloka": settings.playwright_user_data_dir_traveloka.strip(),
+        "tiket": settings.playwright_user_data_dir_tiket.strip(),
     }
     value = platform_dirs.get(platform, "")
     if value:
@@ -192,7 +227,29 @@ def check_platform_profile(platform: str, settings: Settings) -> CheckResult:
     profile = _resolve_profile_dir(platform, settings)
     label = f"{platform.replace('_', ' ').title()} profile"
 
+    if not uses_saved_profile(
+        private_mode=settings.browser_private_mode,
+        persistent=settings.browser_persistent_platforms,
+        platform=platform,
+    ):
+        return CheckResult(
+            name=f"profile_{platform}",
+            label=label,
+            level="skip",
+            message="private mode: fresh browser each crawl (profile not used)",
+            metadata={"path": str(profile)},
+        )
+
     if not profile.exists():
+        if platform in PLATFORMS_MANUAL_CHECK:
+            return CheckResult(
+                name=f"profile_{platform}",
+                label=label,
+                level="skip",
+                message="optional: only needed to crawl this site directly",
+                fix_command=f"python scripts/platform_login_warmup.py --platform {platform}",
+                metadata={"path": str(profile)},
+            )
         if platform in PLATFORMS_LOGIN_REQUIRED:
             return CheckResult(
                 name=f"profile_{platform}",
@@ -234,7 +291,7 @@ def run_all_checks(settings: Settings) -> list[CheckResult]:
         check_dotenv(),
         check_dotenv_settings(settings),
     ]
-    for platform in PLATFORMS_LOGIN_REQUIRED:
+    for platform in PLATFORMS_LOGIN_REQUIRED + PLATFORMS_MANUAL_CHECK:
         results.append(check_platform_profile(platform, settings))
     return results
 
@@ -288,9 +345,7 @@ async def probe_platform_session(platform: str, settings: Settings) -> CheckResu
         "headless": True,
         "args": ["--disable-blink-features=AutomationControlled"],
     }
-    channel = settings.playwright_browser_channel.strip().lower()
-    if channel and channel != "chromium":
-        launch_kwargs["channel"] = channel
+    launch_kwargs.update(launch_channel_kwargs(settings.playwright_browser_channel))
 
     try:
         async with async_playwright() as pw:

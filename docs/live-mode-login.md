@@ -15,18 +15,19 @@ cp .env.example .env
 ```dotenv
 DEMO_MODE=false
 HEADLESS=false
-PLAYWRIGHT_BROWSER_CHANNEL=chrome
+PLAYWRIGHT_BROWSER_CHANNEL=msedge
 ```
 
-3. Install the browser channel:
+3. Make sure the browser is available:
 
-```bash
-playwright install chrome
-```
+- `msedge` (default) and `chrome` use the browser already installed on the system.
+  `hotelrate-mcp doctor` reports whether it was found. Only if it is missing, run
+  `playwright install msedge` (or `chrome`); this may need admin rights.
+- `chromium` uses Playwright's own browser: run `playwright install chromium`.
 
 ## Warm Up Login Profiles
 
-Run each platform warmup script and complete login manually in the opened Chrome window:
+Run each platform warmup script and complete login manually in the opened browser window (Edge by default):
 
 ```bash
 python scripts/platform_login_warmup.py --platform trip --wait-seconds 300

@@ -95,7 +95,7 @@ hotelrate-mcp doctor
   Prerequisites
     ✓ Python ≥3.12 — Python 3.13.3
     ✓ Playwright package — installed
-    ✓ Chromium browser — found
+    ✓ Microsoft Edge — channel=msedge (C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe)
 
   Configuration
     ✓ .env file — exists
@@ -262,10 +262,11 @@ hotelrate-mcp setup
 1. Edit `.env`:
    ```dotenv
    DEMO_MODE=false
-   PLAYWRIGHT_BROWSER_CHANNEL=chrome
+   PLAYWRIGHT_BROWSER_CHANNEL=msedge   # or chrome / chromium
    ```
 
-2. Install browser: `playwright install chrome`
+2. Browser: `msedge` and `chrome` use the system install (no download needed).
+   For `chromium`, run `playwright install chromium`.
 
 3. Log in to each platform:
    ```bash
@@ -278,6 +279,8 @@ hotelrate-mcp setup
 5. Verify: `hotelrate-mcp doctor --probe`
 
 See [docs/live-mode-login.md](docs/live-mode-login.md) for the full walkthrough.
+
+Indonesia (Edge, IDR, Traveloka/tiket.com via Google, price watch with Telegram alerts): see [docs/indonesia-setup.md](docs/indonesia-setup.md).
 
 </details>
 

@@ -67,7 +67,7 @@ hotelrate-mcp serve --transport sse --port 8080
 hotelrate-mcp serve --transport streamable-http --port 8080
 ```
 
-For live OTA debugging with a real Chrome window, see [docs/live-mode-login.md](docs/live-mode-login.md).
+For live OTA debugging with a real browser window (Microsoft Edge by default), see [docs/live-mode-login.md](docs/live-mode-login.md).
 
 ## Project Structure
 

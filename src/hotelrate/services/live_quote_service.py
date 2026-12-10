@@ -9,8 +9,17 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from hotelrate.collectors import AgodaCollector, BookingCollector, GoogleHotelsCollector, TripCollector
+from hotelrate.collectors import (
+    AgodaCollector,
+    BookingCollector,
+    GoogleHotelsCollector,
+    TiketCollector,
+    TravelokaCollector,
+    TripCollector,
+)
+from hotelrate.collectors.base import BlockedByChallengeError, HotelMismatchError
 from hotelrate.config import Settings, get_settings
+from hotelrate.core.money import nightly_price
 from hotelrate.schemas import (
     BatchQuoteRequest,
     BatchQuoteResponse,
@@ -48,6 +57,13 @@ class AttemptState:
 
 
 class LiveQuoteService:
+    # Sites behind bot checks that need a one-time manual check in the browser:
+    # only crawled when the request names them. Their prices also reach the
+    # results through Google Hotels (supplier rows) when Google lists them.
+    OPT_IN_PLATFORMS = frozenset({Platform.TRAVELOKA, Platform.TIKET})
+    # Meta-search returns one row per booking site, so keep more of them.
+    OFFER_ROW_LIMITS = {Platform.GOOGLE_HOTELS: 30}
+
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -59,9 +75,15 @@ class LiveQuoteService:
             Platform.BOOKING: BookingCollector(self.settings),
             Platform.GOOGLE_HOTELS: GoogleHotelsCollector(self.settings),
             Platform.AGODA: AgodaCollector(self.settings),
+            Platform.TRAVELOKA: TravelokaCollector(self.settings),
+            Platform.TIKET: TiketCollector(self.settings),
         }
         self.platform_semaphore = asyncio.Semaphore(self.settings.platform_max_concurrency)
         self.batch_task_semaphore = asyncio.Semaphore(self.settings.batch_task_concurrency)
+
+    def default_platforms(self) -> list[Platform]:
+        """Platforms crawled when a request does not name any (opt-in ones excluded)."""
+        return [platform for platform in self.collectors if platform not in self.OPT_IN_PLATFORMS]
 
     @staticmethod
     def _request_contains_google(request: LiveQuoteRequest) -> bool:
@@ -135,7 +157,7 @@ class LiveQuoteService:
         request: LiveQuoteRequest,
         on_progress: Callable[[str, str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> LiveQuoteResponse:
-        platforms = request.platforms or list(self.collectors.keys())
+        platforms = request.platforms or self.default_platforms()
         if not platforms:
             return LiveQuoteResponse(request=request, results=[])
 
@@ -290,6 +312,7 @@ class LiveQuoteService:
                 currency=request.currency,
                 locale=request.locale,
                 market=request.market,
+                hotel_name=request.hotel_name,
             )
 
             if on_progress:
@@ -309,9 +332,27 @@ class LiveQuoteService:
                     stagger_ms = self.settings.platform_request_stagger_ms
                     if stagger_ms > 0 and len(attempts) > 0:
                         await asyncio.sleep(stagger_ms / 1000)
-                    offers = await collector.fetch_rates(search)
+                    offers = await asyncio.wait_for(
+                        collector.fetch_rates(search),
+                        timeout=self.settings.platform_attempt_timeout_seconds,
+                    )
             except Exception as exc:
-                diagnosis = f"crawl error: {exc}"
+                blocked = isinstance(exc, BlockedByChallengeError)
+                if blocked:
+                    diagnosis = f"blocked: {exc}"
+                elif isinstance(exc, HotelMismatchError):
+                    diagnosis = f"wrong hotel: {exc}"
+                    # Never reuse a cached URL that points at another property.
+                    if self.mapping_cache.get(
+                        platform=platform, hotel_name=request.hotel_name, city=request.city
+                    ) == candidate_url:
+                        self.mapping_cache.delete(
+                            platform=platform, hotel_name=request.hotel_name, city=request.city
+                        )
+                elif isinstance(exc, TimeoutError):
+                    diagnosis = f"timeout after {self.settings.platform_attempt_timeout_seconds}s"
+                else:
+                    diagnosis = f"crawl error: {exc}"
                 state = AttemptState(
                     request=search,
                     url=candidate_url,
@@ -334,13 +375,19 @@ class LiveQuoteService:
                             "elapsed": time.monotonic() - t0,
                         },
                     )
+                if blocked:
+                    # Captcha / login wall: retrying would only hit it again.
+                    break
                 continue
 
             if not offers and platform in {Platform.TRIP, Platform.BOOKING, Platform.AGODA}:
                 try:
                     async with self.platform_semaphore:
                         await asyncio.sleep(1.1)
-                        offers = await collector.fetch_rates(search)
+                        offers = await asyncio.wait_for(
+                            collector.fetch_rates(search),
+                            timeout=self.settings.platform_attempt_timeout_seconds,
+                        )
                 except Exception:
                     pass
 
@@ -382,6 +429,8 @@ class LiveQuoteService:
         if (
             best is not None
             and platform != Platform.AGODA
+            # No third-party scraping for sites that asked for a human check.
+            and platform not in self.OPT_IN_PLATFORMS
             and self.settings.firecrawl_enabled
             and getattr(self.settings, "firecrawl_fallback_for_live_quote", True)
             and best.structured_count == 0
@@ -467,6 +516,9 @@ class LiveQuoteService:
             diagnosis = "no candidate URL resolved"
             if attempts:
                 diagnosis = "all attempts failed (see attempts diagnosis)"
+                blocked = [a.diagnosis for a in attempts if a.diagnosis.startswith("blocked:")]
+                if blocked:
+                    diagnosis = blocked[-1]
             if on_progress:
                 await on_progress(
                     platform_key,
@@ -498,6 +550,10 @@ class LiveQuoteService:
             for item in attempts
         ]
 
+        nights = max((best.request.checkout - best.request.checkin).days, 1)
+        # Prices read from page text are only kept from the hotel's own page:
+        # on a search-results page they belong to other hotels.
+        fallback_trusted = self.discovery.is_detail_url(platform, best.url)
         offer_rows = [
             LiveOffer(
                 room_name=offer.room_name,
@@ -509,12 +565,18 @@ class LiveQuoteService:
                 cancellation_policy=offer.cancellation_policy,
                 source_url=offer.source_url,
                 mode=str(offer.raw_payload.get("mode", "parsed")),
+                taxes_included=offer.taxes_included,
+                price_basis=offer.price_basis,
+                nights=nights,
+                price_per_night=nightly_price(offer.final_price, offer.price_basis, nights),
+                supplier=offer.raw_payload.get("supplier"),
+                supplier_id=offer.raw_payload.get("supplier_id"),
             )
-            for offer in best.offers[:10]
+            for offer in best.offers[: self.OFFER_ROW_LIMITS.get(platform, 10)]
             if not (
-                platform == Platform.AGODA
-                and str(offer.raw_payload.get("mode", "")).lower()
+                str(offer.raw_payload.get("mode", "")).lower()
                 in {"text_fallback", "firecrawl_fallback", "url_fallback"}
+                and (platform == Platform.AGODA or not fallback_trusted)
             )
         ]
 
@@ -615,6 +677,9 @@ class LiveQuoteService:
 
         if platform == Platform.TRIP:
             selected = detail_urls[:1] + fallback_urls[:2]
+        elif platform in self.OPT_IN_PLATFORMS:
+            # Only real hotel pages: their search pages redirect or trigger bot checks.
+            selected = detail_urls[:2]
         elif platform in {Platform.BOOKING, Platform.AGODA}:
             selected = detail_urls[:2] + fallback_urls[:1]
         else:
@@ -654,6 +719,12 @@ class LiveQuoteService:
             if "/hotel/" in path:
                 return path.split("/hotel/")[0]
             return path or hotel_name
+
+        if platform in self.OPT_IN_PLATFORMS:
+            match = re.search(r"-(\d{6,})/?$", parsed.path)
+            if match:
+                return match.group(1)
+            return hotel_name
 
         return hotel_name
 

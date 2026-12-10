@@ -85,11 +85,43 @@ def test_playwright_package_missing(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_browser_binary_non_chromium():
+def test_browser_binary_default_channel_is_msedge():
+    assert Settings(_env_file=None).playwright_browser_channel == "msedge"
+
+
+def test_browser_binary_msedge_found(monkeypatch, tmp_path):
+    exe = tmp_path / "msedge.exe"
+    exe.write_text("")
+    monkeypatch.setattr("hotelrate.apps.mcp.cli.checks.find_system_browser", lambda _: exe)
+    settings = _make_settings(playwright_browser_channel="msedge")
+    result = check_browser_binary(settings)
+    assert result.level == "ok"
+    assert result.label == "Microsoft Edge"
+    assert "channel=msedge" in result.message
+
+
+def test_browser_binary_msedge_missing(monkeypatch):
+    monkeypatch.setattr("hotelrate.apps.mcp.cli.checks.find_system_browser", lambda _: None)
+    settings = _make_settings(playwright_browser_channel="msedge")
+    result = check_browser_binary(settings)
+    assert result.level == "error"
+    assert "playwright install msedge" in result.fix_command
+
+
+def test_browser_binary_chrome_found(monkeypatch, tmp_path):
+    exe = tmp_path / "chrome.exe"
+    exe.write_text("")
+    monkeypatch.setattr("hotelrate.apps.mcp.cli.checks.find_system_browser", lambda _: exe)
     settings = _make_settings(playwright_browser_channel="chrome")
     result = check_browser_binary(settings)
     assert result.level == "ok"
-    assert "system" in result.message
+    assert result.label == "Google Chrome"
+
+
+def test_browser_binary_unknown_channel_warns():
+    settings = _make_settings(playwright_browser_channel="mystery")
+    result = check_browser_binary(settings)
+    assert result.level == "warning"
 
 
 def test_browser_binary_playwright_missing(monkeypatch):

@@ -15,8 +15,20 @@ build/
 # Reports and runtime artifacts
 reports/*_debug_*.json
 reports/*_debug_*.html
+reports/*_debug_*.png
 reports/google_runtime_*.html
 reports/google_runtime_*.json
 reports/nightly_quote_report.json
 reports/live_*.json
 reports/url_mapping_cache.json
+
+# Local MCP client config (absolute paths); see .mcp.json.example
+.mcp.json
+reports/*.log
+
+# ota_watch.py: personal watchlist and price history (see watchlist.example.json)
+watchlist.json
+reports/ota_price_history.csv
+reports/ota_watch_state.json
+reports/ota_watch_state.tmp
+reports/ota_watch.lock

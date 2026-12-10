@@ -38,6 +38,13 @@ class UrlMappingCache:
             return value
         return None
 
+    def delete(self, *, platform: Platform, hotel_name: str, city: str) -> None:
+        """Forget a mapping (e.g. the cached page turned out to be another hotel)."""
+        data = self._load()
+        key = self._key(platform=platform, hotel_name=hotel_name, city=city)
+        if data.pop(key, None) is not None:
+            self._save(data)
+
     def set(self, record: UrlMappingRecord) -> None:
         if not record.url.startswith("http"):
             return

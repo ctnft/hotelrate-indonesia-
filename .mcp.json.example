@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "hotelrate": {
+      "type": "stdio",
+      "command": "C:/path/to/hotelrate-crawl/.venv/Scripts/hotelrate-mcp.exe",
+      "args": [],
+      "env": {
+        "DEMO_MODE": "false",
+        "PLAYWRIGHT_BROWSER_CHANNEL": "msedge",
+        "HEADLESS": "false",
+        "HOTELRATE_HOME": "C:/path/to/hotelrate-crawl"
+      }
+    }
+  }
+}

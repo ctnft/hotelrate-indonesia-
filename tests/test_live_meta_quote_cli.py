@@ -36,7 +36,8 @@ def test_build_runtime_settings_assigns_missing_platform_profiles(monkeypatch) -
     resolved = module.build_runtime_settings(args, [Platform.BOOKING, Platform.GOOGLE_HOTELS])
 
     assert resolved.google_skip is False
-    assert resolved.playwright_user_data_dir_booking.endswith("/.playwright/booking-profile")
+    booking_dir = Path(resolved.playwright_user_data_dir_booking).as_posix()
+    assert booking_dir.endswith("/.playwright/booking-profile")
     assert resolved.playwright_user_data_dir_google_hotels == ""
 
 

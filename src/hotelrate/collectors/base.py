@@ -13,19 +13,70 @@ from collections.abc import Iterable
 from decimal import InvalidOperation
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from typing import Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, Response
 
 from hotelrate.config import Settings
+from hotelrate.core.browser import launch_channel_kwargs, uses_saved_profile
+from hotelrate.core.hotel_match import hotel_name_score, is_same_hotel
 from hotelrate.core.market_locale import accept_language_header, normalize_bcp47_locale
+from hotelrate.core.money import (
+    extract_zero_decimal_prices,
+    is_zero_decimal,
+    price_bounds,
+)
 from hotelrate.schemas import Platform, RawRateOffer, SearchRequest
+
+
+class BlockedByChallengeError(RuntimeError):
+    """The site showed a captcha / bot check / login wall instead of prices.
+
+    The crawler does not try to get past it: the user has to solve it in the
+    browser window (login warmup), then retry.
+    """
+
+
+class HotelMismatchError(RuntimeError):
+    """The crawled page is a different property than the requested hotel."""
 
 
 class BaseCollector(ABC):
     platform: Platform
+    # Older collectors launch with "--disable-blink-features=AutomationControlled"
+    # and hide navigator.webdriver. New collectors set this to False and run the
+    # browser exactly as installed.
+    LEGACY_LAUNCH_TWEAKS: ClassVar[bool] = True
+
+    # Text that shows the page is a captcha / bot check / login wall.
+    CHALLENGE_URL_MARKERS: tuple[str, ...] = (
+        "captcha",
+        "/challenge",
+        "px-captcha",
+        "/sorry/",
+        "/account/signin",
+        "/login",
+    )
+    CHALLENGE_TEXT_MARKERS: tuple[str, ...] = (
+        "captcha",
+        "are you a robot",
+        "are you human",
+        "verify you are human",
+        "press & hold",
+        "press and hold",
+        "pastikan anda bukan robot",
+        "verifikasi bahwa anda manusia",
+        "unusual traffic",
+        "access denied",
+        "akses ditolak",
+        "robot atau manusia",
+        "verifikasi bahwa kamu manusia",
+        "verifying you are human",
+        "checking your browser",
+        "just a moment...",
+    )
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -92,11 +143,12 @@ class BaseCollector(ABC):
         "含税",
         "房价",
         "今晚",
-    )
-    USER_AGENTS: tuple[str, ...] = (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "malam",
+        "/malam",
+        "per malam",
+        "termasuk pajak",
+        "harga",
+        "kamar",
     )
 
     @abstractmethod
@@ -145,8 +197,9 @@ class BaseCollector(ABC):
         pw: Playwright,
         request: SearchRequest | None = None,
     ) -> tuple[Browser | None, BrowserContext]:
+        legacy = self.LEGACY_LAUNCH_TWEAKS
         launch_kwargs: dict[str, Any] = {"headless": self.settings.headless}
-        if self.settings.playwright_disable_automation_flags:
+        if legacy and self.settings.playwright_disable_automation_flags:
             launch_kwargs["args"] = [
                 "--disable-blink-features=AutomationControlled",
                 "--disable-dev-shm-usage",
@@ -158,21 +211,24 @@ class BaseCollector(ABC):
                 "--no-first-run",
             ]
 
-        channel = self.settings.playwright_browser_channel.strip()
         user_data_dir = self._resolve_user_data_dir()
         locale = normalize_bcp47_locale(request.locale if request else "en-US")
         context_kwargs: dict[str, Any] = {
             "locale": locale,
-            "user_agent": random.choice(self.USER_AGENTS),
+            # No user_agent override: the browser (Edge/Chrome) reports its own identity.
             "viewport": {"width": 1360, "height": 900},
         }
+        timezone_id = (getattr(self.settings, "default_timezone", "") or "").strip()
+        if timezone_id:
+            context_kwargs["timezone_id"] = timezone_id
+        # Only CORS-safelisted headers: extra_http_headers go on every request, and a
+        # non-safelisted one (e.g. Upgrade-Insecure-Requests) forces a CORS preflight
+        # that CDNs reject, so pages load without their CSS/JS (seen on Trip.com).
         non_persistent_headers = {
             "Accept-Language": accept_language_header(locale),
-            "Upgrade-Insecure-Requests": "1",
         }
 
-        if channel and channel != "chromium":
-            launch_kwargs["channel"] = channel
+        launch_kwargs.update(launch_channel_kwargs(self.settings.playwright_browser_channel))
 
         if user_data_dir:
             context = await pw.chromium.launch_persistent_context(
@@ -180,9 +236,10 @@ class BaseCollector(ABC):
                 **context_kwargs,
                 **launch_kwargs,
             )
-            await context.add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-            )
+            if legacy:
+                await context.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                )
             return None, context
 
         browser = await pw.chromium.launch(**launch_kwargs)
@@ -190,13 +247,21 @@ class BaseCollector(ABC):
             **context_kwargs,
             extra_http_headers=non_persistent_headers,
         )
-        await context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-        )
+        if legacy:
+            await context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
         return browser, context
 
     def _resolve_user_data_dir(self) -> str:
         platform = getattr(self, "platform", None)
+        if platform is not None and not uses_saved_profile(
+            private_mode=getattr(self.settings, "browser_private_mode", False),
+            persistent=getattr(self.settings, "browser_persistent_platforms", ""),
+            platform=platform.value,
+        ):
+            # Private mode: fresh incognito-like context, nothing saved.
+            return ""
         if platform == Platform.TRIP:
             value = self.settings.playwright_user_data_dir_trip.strip()
             if value:
@@ -207,6 +272,14 @@ class BaseCollector(ABC):
                 return value
         elif platform == Platform.AGODA:
             value = self.settings.playwright_user_data_dir_agoda.strip()
+            if value:
+                return value
+        elif platform == Platform.TRAVELOKA:
+            value = self.settings.playwright_user_data_dir_traveloka.strip()
+            if value:
+                return value
+        elif platform == Platform.TIKET:
+            value = self.settings.playwright_user_data_dir_tiket.strip()
             if value:
                 return value
         elif platform == Platform.GOOGLE_HOTELS:
@@ -471,11 +544,12 @@ class BaseCollector(ABC):
         *,
         page: Page,
         request: SearchRequest,
-        min_price: Decimal = Decimal("20"),
-        max_price: Decimal = Decimal("10000"),
+        min_price: Decimal | None = None,
+        max_price: Decimal | None = None,
         max_offers: int = 8,
     ) -> list[RawRateOffer]:
         text = await page.inner_text("body")
+        min_price, max_price = self._resolve_price_bounds(request.currency, min_price, max_price)
         prices = self._extract_prices_from_text(
             text=text,
             currency=request.currency,
@@ -512,12 +586,13 @@ class BaseCollector(ABC):
         *,
         body_text: str,
         request: SearchRequest,
-        min_price: Decimal = Decimal("20"),
-        max_price: Decimal = Decimal("10000"),
+        min_price: Decimal | None = None,
+        max_price: Decimal | None = None,
         max_offers: int = 8,
         mode: str = "text_fallback",
     ) -> list[RawRateOffer]:
         """Parse prices from plain body text (e.g. from Firecrawl HTML/markdown)."""
+        min_price, max_price = self._resolve_price_bounds(request.currency, min_price, max_price)
         prices = self._extract_prices_from_text(
             text=body_text,
             currency=request.currency,
@@ -547,6 +622,125 @@ class BaseCollector(ABC):
                 )
             )
         return offers
+
+    @staticmethod
+    def _resolve_price_bounds(
+        currency: str,
+        min_price: Decimal | None,
+        max_price: Decimal | None,
+    ) -> tuple[Decimal, Decimal]:
+        low, high = price_bounds(currency)
+        return (min_price if min_price is not None else low, max_price if max_price is not None else high)
+
+    async def detect_challenge(self, page: Page) -> str | None:
+        """Return a short reason if the page is a captcha / bot check / login wall."""
+        try:
+            url = str(page.url).lower()
+        except Exception:
+            url = ""
+        for marker in self.CHALLENGE_URL_MARKERS:
+            if marker in url:
+                return f"url contains '{marker}'"
+        try:
+            title = (await page.title()).lower()
+            body = (await page.inner_text("body", timeout=3000))[:4000].lower()
+        except Exception:
+            return None
+        for marker in self.CHALLENGE_TEXT_MARKERS:
+            if marker in title or marker in body:
+                return f"page shows '{marker}'"
+        return None
+
+    async def raise_if_challenge(self, page: Page) -> None:
+        reason = await self.detect_challenge(page)
+        if reason is None:
+            return
+        await self.save_debug_screenshot(page, tag="challenge", force=True)
+        raise BlockedByChallengeError(
+            f"{self.platform.value}: captcha/login required ({reason}). "
+            f"Solve it in the browser: python scripts/platform_login_warmup.py "
+            f"--platform {self.platform.value}"
+        )
+
+    async def save_debug_screenshot(
+        self,
+        page: Page,
+        *,
+        tag: str = "empty",
+        force: bool = False,
+    ) -> str | None:
+        """Save a full-page PNG to reports/ per the DEBUG_SCREENSHOTS setting."""
+        mode = getattr(self.settings, "debug_screenshots", "on_empty")
+        if mode == "never" or (mode == "on_empty" and not force and tag != "empty"):
+            return None
+        try:
+            reports_dir = Path("reports")
+            reports_dir.mkdir(parents=True, exist_ok=True)
+            path = reports_dir / f"{self.platform.value}_debug_{tag}_{int(time.time() * 1000)}.png"
+            # Scroll through once so lazily rendered room cards are drawn.
+            for fraction in (0.25, 0.5, 0.75, 1.0, 0.0):
+                await page.evaluate(f"window.scrollTo(0, document.body.scrollHeight * {fraction})")
+                await page.wait_for_timeout(350)
+            await page.screenshot(path=str(path), full_page=True, timeout=15000)
+            self.logger.info("%s screenshot saved: %s", self.platform.value, path)
+            return str(path)
+        except Exception as exc:
+            self.logger.debug("%s screenshot failed: %s", self.platform.value, exc)
+            return None
+
+    @staticmethod
+    def annotate_price_semantics(
+        offers: list[RawRateOffer],
+        by_mode: dict[str, tuple[str, bool | None]],
+    ) -> list[RawRateOffer]:
+        """Set price_basis / taxes_included from the offer's extraction mode.
+
+        Offers that already carry a non-default value keep it.
+        """
+        out: list[RawRateOffer] = []
+        for offer in offers:
+            mode = str(offer.raw_payload.get("mode", ""))
+            if mode in by_mode and offer.price_basis == "unknown" and offer.taxes_included is None:
+                basis, taxes = by_mode[mode]
+                offer = offer.model_copy(update={"price_basis": basis, "taxes_included": taxes})
+            out.append(offer)
+        return out
+
+    PAGE_IDENTITY_JS: ClassVar[str] = """() => [
+        document.title || '',
+        (document.querySelector('h1') || {}).innerText || '',
+        (document.querySelector('meta[property="og:title"]') || {}).content || '',
+    ].join(' | ')"""
+
+    async def check_hotel_identity(self, page: Page, request: SearchRequest | None) -> None:
+        """Raise HotelMismatchError if the page title / h1 names another hotel."""
+        if request is None or not (request.hotel_name or "").strip():
+            return
+        try:
+            identity = await page.evaluate(self.PAGE_IDENTITY_JS)
+        except Exception:  # noqa: BLE001 - page gone: nothing to compare
+            return
+        if is_same_hotel(request.hotel_name, str(identity)) is False:
+            await self.save_debug_screenshot(page, tag="wrong_hotel", force=True)
+            score = hotel_name_score(request.hotel_name, str(identity)) or 0.0
+            raise HotelMismatchError(
+                f"{self.platform.value}: page is not '{request.hotel_name}' "
+                f"(page: {str(identity)[:120]!r}, name match {score:.0%})"
+            )
+
+    async def finish_page(
+        self,
+        page: Page,
+        offers: list[RawRateOffer],
+        request: SearchRequest | None = None,
+    ) -> None:
+        """Common end-of-crawl checks: hotel identity, challenge detection, debug screenshot."""
+        if offers:
+            await self.check_hotel_identity(page, request)
+            await self.save_debug_screenshot(page, tag="ok")
+            return
+        await self.raise_if_challenge(page)
+        await self.save_debug_screenshot(page, tag="empty")
 
     def count_structured_offers(self, offers: list[RawRateOffer]) -> int:
         total = 0
@@ -630,14 +824,26 @@ class BaseCollector(ABC):
             cleaned = re.sub(r"[^0-9.,-]", "", value.strip())
             if not cleaned:
                 return None
-            if cleaned.count(",") > 0 and cleaned.count(".") == 0:
-                cleaned = cleaned.replace(",", ".")
-            else:
-                cleaned = cleaned.replace(",", "")
+            negative = cleaned.startswith("-")
+            cleaned = cleaned.replace("-", "")
+            dots, commas = cleaned.count("."), cleaned.count(",")
+            if dots and commas:
+                # Right-most separator is the decimal point: 1,234.56 / 1.234,56
+                if cleaned.rfind(",") > cleaned.rfind("."):
+                    cleaned = cleaned.replace(".", "").replace(",", ".")
+                else:
+                    cleaned = cleaned.replace(",", "")
+            elif dots > 1:
+                cleaned = cleaned.replace(".", "")  # 1.500.000
+            elif commas > 1:
+                cleaned = cleaned.replace(",", "")  # 1,500,000
+            elif commas == 1:
+                cleaned = cleaned.replace(",", ".")  # 1234,56
             try:
-                return Decimal(cleaned)
+                number = Decimal(cleaned)
             except InvalidOperation:
                 return None
+            return -number if negative else number
         return None
 
     def _save_debug_payloads(self, platform_name: str, payloads: list[dict[str, Any]]) -> None:
@@ -695,6 +901,14 @@ class BaseCollector(ABC):
         max_results: int,
     ) -> list[Decimal]:
         currency = currency.upper()
+        if is_zero_decimal(currency):
+            return extract_zero_decimal_prices(
+                text,
+                min_price=min_price,
+                max_price=max_price,
+                max_results=max_results,
+                context_keywords=self.PRICE_CONTEXT_KEYWORDS,
+            )
         currency_tokens = (
             currency,
             "USD",

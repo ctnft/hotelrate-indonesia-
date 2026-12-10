@@ -72,7 +72,9 @@ async def test_list_platforms_returns_all_platforms():
         assert len(result.content) == 1
         data = json.loads(result.content[0].text)
         platform_names = sorted(p["name"] for p in data["platforms"])
-        assert platform_names == ["agoda", "booking", "google_hotels", "trip"]
+        assert platform_names == ["agoda", "booking", "google_hotels", "tiket", "traveloka", "trip"]
+        opt_in = {p["name"]: p.get("note", "") for p in data["platforms"]}
+        assert "Opt-in" in opt_in["tiket"] and "Opt-in" in opt_in["traveloka"]
         assert "demo_mode" in data
 
 
@@ -220,7 +222,9 @@ def test_preflight_live_mode_returns_error_level():
 
 def test_preflight_no_issues_when_all_present():
     """No issues when playwright is installed and chromium binary exists."""
-    settings = Settings(demo_mode=False, firecrawl_enabled=False)
+    settings = Settings(
+        demo_mode=False, firecrawl_enabled=False, playwright_browser_channel="chromium"
+    )
     with (
         patch("hotelrate.apps.mcp.preflight.importlib.util.find_spec", return_value=True),
         patch("hotelrate.apps.mcp.preflight._CHROMIUM_CACHE") as mock_cache,
@@ -238,7 +242,9 @@ def test_preflight_no_issues_when_all_present():
 
 def test_preflight_chromium_missing_live_mode():
     """In live mode, missing chromium binary should produce error-level issue."""
-    settings = Settings(demo_mode=False, firecrawl_enabled=False)
+    settings = Settings(
+        demo_mode=False, firecrawl_enabled=False, playwright_browser_channel="chromium"
+    )
     with (
         patch("hotelrate.apps.mcp.preflight.importlib.util.find_spec", return_value=True),
         patch("hotelrate.apps.mcp.preflight._CHROMIUM_CACHE") as mock_cache,
@@ -251,6 +257,33 @@ def test_preflight_chromium_missing_live_mode():
     assert len(chromium_issues) == 1
     assert chromium_issues[0]["level"] == "error"
     assert "playwright install chromium" in chromium_issues[0]["fix_command"]
+
+
+def test_preflight_msedge_missing_live_mode():
+    """In live mode, a missing system Edge produces an error-level browser issue."""
+    settings = Settings(demo_mode=False, firecrawl_enabled=False, playwright_browser_channel="msedge")
+    with (
+        patch("hotelrate.apps.mcp.preflight.importlib.util.find_spec", return_value=True),
+        patch("hotelrate.apps.mcp.preflight.find_system_browser", return_value=None),
+    ):
+        issues = check_environment(settings)
+
+    browser_issues = [i for i in issues if i["check"] == "browser_binary"]
+    assert len(browser_issues) == 1
+    assert browser_issues[0]["level"] == "error"
+    assert "Microsoft Edge" in browser_issues[0]["message"]
+    assert not [i for i in issues if i["check"] == "chromium_binary"]
+
+
+def test_preflight_msedge_present_no_browser_issue():
+    settings = Settings(demo_mode=False, firecrawl_enabled=False, playwright_browser_channel="msedge")
+    with (
+        patch("hotelrate.apps.mcp.preflight.importlib.util.find_spec", return_value=True),
+        patch("hotelrate.apps.mcp.preflight.find_system_browser", return_value="C:/msedge.exe"),
+    ):
+        issues = check_environment(settings)
+
+    assert not [i for i in issues if i["check"] in {"browser_binary", "chromium_binary"}]
 
 
 def test_preflight_dotenv_missing():

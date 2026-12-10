@@ -9,6 +9,7 @@ from playwright.async_api import async_playwright
 
 from hotelrate.collectors.base import BaseCollector
 from hotelrate.core.market_locale import trip_locale_query_value
+from hotelrate.core.money import is_zero_decimal, parse_money
 from hotelrate.schemas import Platform, RawRateOffer, SearchRequest
 
 
@@ -52,6 +53,7 @@ class TripCollector(BaseCollector):
                     offers = await self.parse_ld_json_fallback(page=page, request=request, max_offers=10)
                 if not offers and not signin_redirected and await self._has_offer_signals(page=page, request=request):
                     offers = await self.parse_text_price_fallback(page=page, request=request, max_offers=6)
+                await self.finish_page(page, offers, request)
 
                 spider_error = self._find_spider_error_code(payloads)
                 if spider_error is not None:
@@ -153,20 +155,36 @@ class TripCollector(BaseCollector):
                 if not room_name:
                     continue
 
-                final_price = (
-                    self._extract_decimal_path(raw_sale, ("totalPriceInfo", "total", "content"))
-                    or self._extract_decimal_path(raw_sale, ("priceDetail", "priceInfo", "totalPrice", "content"))
-                    or self._extract_decimal_path(raw_sale, ("priceInfo", "displayPrice"))
+                # totalPriceInfo.total = whole stay incl. taxes (payTax is its tax line);
+                # priceInfo.displayPrice = the nightly price shown on the room card.
+                currency = str(
+                    self._extract_text(raw_sale.get("priceInfo", {}), ("currency",))
+                    or request.currency
+                ).upper()
+                price_basis = "total_stay"
+                taxes_included: bool | None = True
+                final_price = self._extract_decimal_path(
+                    raw_sale, ("totalPriceInfo", "total", "content"), currency
                 )
+                if final_price is None:
+                    taxes_included = None
+                    final_price = self._extract_decimal_path(
+                        raw_sale, ("priceDetail", "priceInfo", "totalPrice", "content"), currency
+                    )
+                if final_price is None:
+                    price_basis = "per_night"
+                    final_price = self._extract_decimal_path(raw_sale, ("priceInfo", "displayPrice"), currency)
                 # quantityDays = number of nights, NOT price — do not use for base_price
                 base_price = (
-                    self._extract_decimal_path(raw_sale, ("priceInfo", "price"))
-                    or self._extract_decimal_path(raw_sale, ("priceInfo", "displayPrice"))
-                    or self._extract_decimal_path(raw_sale, ("priceDetail", "priceInfo", "totalPrice", "content"))
+                    self._extract_decimal_path(raw_sale, ("priceInfo", "price"), currency)
+                    or self._extract_decimal_path(raw_sale, ("priceInfo", "displayPrice"), currency)
+                    or self._extract_decimal_path(
+                        raw_sale, ("priceDetail", "priceInfo", "totalPrice", "content"), currency
+                    )
                 )
                 tax_fee = (
-                    self._extract_decimal_path(raw_sale, ("totalPriceInfo", "payTax", "price"))
-                    or self._extract_decimal_path(raw_sale, ("totalPriceInfo", "payTax", "content"))
+                    self._extract_decimal_path(raw_sale, ("totalPriceInfo", "payTax", "price"), currency)
+                    or self._extract_decimal_path(raw_sale, ("totalPriceInfo", "payTax", "content"), currency)
                     or Decimal("0")
                 )
 
@@ -179,10 +197,6 @@ class TripCollector(BaseCollector):
                 if final_price is None or base_price is None or final_price <= Decimal("0"):
                     continue
 
-                currency = str(
-                    self._extract_text(raw_sale.get("priceInfo", {}), ("currency",))
-                    or request.currency
-                ).upper()
                 meal_plan = self._trip_meal_label(raw_sale.get("mealInfo"))
                 cancellation_policy = self._trip_cancel_label(raw_sale.get("cancelInfo"))
 
@@ -211,6 +225,8 @@ class TripCollector(BaseCollector):
                             "mode": "trip_room_list_oversea",
                             "sale_key": str(sale_key),
                         },
+                        price_basis=price_basis,
+                        taxes_included=taxes_included,
                     )
                 )
 
@@ -268,12 +284,17 @@ class TripCollector(BaseCollector):
                     return text
         return None
 
-    def _extract_decimal_path(self, data: dict[str, Any], keys: tuple[str, ...]) -> Decimal | None:
+    def _extract_decimal_path(
+        self, data: dict[str, Any], keys: tuple[str, ...], currency: str = ""
+    ) -> Decimal | None:
         current: Any = data
         for key in keys:
             if not isinstance(current, dict):
                 return None
             current = current.get(key)
+        if isinstance(current, str) and is_zero_decimal(currency):
+            # "Rp 966.000" is 966000, not 966.000 (IDR has no minor unit).
+            return parse_money(current, currency)
         return self._to_decimal(current)
 
     def _find_spider_error_code(self, payloads: list[dict]) -> int | None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
@@ -14,6 +14,10 @@ class Platform(str, Enum):
     BOOKING = "booking"
     GOOGLE_HOTELS = "google_hotels"
     AGODA = "agoda"
+    # Direct collectors that need a one-time manual bot check in the browser
+    # (opt-in: only crawled when requested by name, see LiveQuoteService).
+    TRAVELOKA = "traveloka"
+    TIKET = "tiket"
 
 
 class SearchRequest(BaseModel):
@@ -40,6 +44,8 @@ class SearchRequest(BaseModel):
         description="ISO 3166-1 alpha-2 country for Google Travel gl=; optional elsewhere.",
     )
     platform_url: str | None = None
+    # Requested hotel name: collectors check the crawled page really is this hotel.
+    hotel_name: str | None = None
 
     @field_validator("market", mode="before")
     @classmethod
@@ -66,6 +72,19 @@ class RawRateOffer(BaseModel):
     source_url: str | None = None
     collected_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     raw_payload: dict[str, Any] = Field(default_factory=dict)
+    # Whether final_price already includes taxes & fees (None = the page did not say).
+    taxes_included: bool | None = None
+    # What final_price covers: one night, or the whole stay.
+    price_basis: Literal["per_night", "total_stay", "unknown"] = "unknown"
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _currency_symbol_to_iso(cls, value: object) -> object:
+        # Some OTAs (e.g. Agoda) return "Rp" instead of "IDR".
+        # Imported here: hotelrate.core's package init imports hotelrate.schemas.
+        from hotelrate.core.money import normalize_currency_code
+
+        return normalize_currency_code(value)
 
 
 class NormalizedSnapshot(BaseModel):

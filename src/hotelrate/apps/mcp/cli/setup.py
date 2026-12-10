@@ -39,6 +39,7 @@ from hotelrate.apps.mcp.cli.ui import (
     select_multiple,
 )
 from hotelrate.config import get_settings
+from hotelrate.core.browser import browser_label, is_bundled_channel, normalize_channel
 
 
 class SetupWizard:
@@ -152,8 +153,16 @@ class SetupWizard:
         print_check(browser.label, browser.level, browser.message, browser.fix_command)
 
         if browser.level == "error":
-            if confirm("Install chromium browser now? (playwright install chromium)"):
-                self._run_subprocess(["playwright", "install", "chromium"])
+            channel = normalize_channel(settings.playwright_browser_channel)
+            if is_bundled_channel(channel):
+                prompt = "Install chromium browser now? (playwright install chromium)"
+            else:
+                prompt = (
+                    f"{browser_label(channel)} not found. Install it via Playwright now? "
+                    f"(playwright install {channel} — may need admin rights)"
+                )
+            if confirm(prompt):
+                self._run_subprocess(["playwright", "install", channel])
                 browser = check_browser_binary(settings)
                 self._results[-1] = browser
                 print_check(browser.label, browser.level, browser.message)

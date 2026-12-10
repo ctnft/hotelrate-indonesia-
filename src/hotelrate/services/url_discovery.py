@@ -2,22 +2,34 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import date
 from html import unescape
 from urllib.parse import parse_qs, parse_qsl, quote_plus, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 
 from hotelrate.config import Settings
+from hotelrate.core.browser import launch_channel_kwargs
 from hotelrate.core.market_locale import (
     accept_language_header,
     agoda_locale_path_prefix,
     booking_lang_param,
     google_hl_gl,
+    google_travel_ts,
     normalize_bcp47_locale,
     trip_locale_query_value,
 )
 from hotelrate.schemas import Platform
 from hotelrate.services.firecrawl_client import FirecrawlClient
+
+
+def _stay_nights(checkin: str, checkout: str) -> int:
+    """Nights between two YYYY-MM-DD dates (Agoda's ``los``); 1 when unparseable."""
+    try:
+        nights = (date.fromisoformat(checkout) - date.fromisoformat(checkin)).days
+    except (TypeError, ValueError):
+        return 1
+    return max(nights, 1)
 
 
 class UrlDiscoveryService:
@@ -26,7 +38,11 @@ class UrlDiscoveryService:
         Platform.BOOKING: "booking.com",
         Platform.AGODA: "agoda.com",
         Platform.GOOGLE_HOTELS: "google.com",
+        Platform.TRAVELOKA: "traveloka.com",
+        Platform.TIKET: "tiket.com",
     }
+    # Traveloka / tiket.com hotel pages: /<locale>/hotel/<country>/<slug>-<numeric id>
+    OTA_HOTEL_PATH_RE = re.compile(r"^/(?:[a-z]{2}-[a-z]{2}/)?hotel/[a-z]+/[a-z0-9-]+-\d{6,}/?$")
     SEARCH_USER_AGENT = (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6_6) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -93,6 +109,23 @@ class UrlDiscoveryService:
         )
         for url, base_score in search_links:
             candidates.append((url, base_score))
+
+        if platform in {Platform.TRAVELOKA, Platform.TIKET}:
+            # Sites with bot checks: never fetch their pages here (no headless
+            # browser, no Firecrawl). Only search-engine links + known URLs.
+            return await self._finalize_candidates(
+                platform=platform,
+                hotel_name=hotel_name,
+                city=city,
+                checkin=checkin,
+                checkout=checkout,
+                adults=adults,
+                children=children,
+                currency=currency,
+                candidates=candidates,
+                locale=locale,
+                market=market,
+            )
 
         html_extracted = await self._extract_detail_urls_from_web_pages(
             platform=platform,
@@ -248,6 +281,7 @@ class UrlDiscoveryService:
                     "children": children,
                     "hl": hl,
                     "gl": gl,
+                    **self._google_stay_params(checkin, checkout, currency),
                 }
             )
             return [f"https://www.google.com/travel/search?{query}"]
@@ -286,7 +320,7 @@ class UrlDiscoveryService:
             search_query = urlencode(
                 {
                     "checkIn": checkin,
-                    "los": 1,
+                    "los": _stay_nights(checkin, checkout),
                     "adults": adults,
                     "children": children,
                     "rooms": 1,
@@ -385,7 +419,7 @@ class UrlDiscoveryService:
             queries.append(f"site:{domain} {query_text} hotel-detail")
         elif platform == Platform.BOOKING:
             queries.append(f"site:{domain} {query_text} /hotel/")
-        elif platform == Platform.AGODA:
+        elif platform in {Platform.AGODA, Platform.TRAVELOKA, Platform.TIKET}:
             queries.append(f"site:{domain} {query_text} /hotel/")
         return self._dedupe(queries)[:4]
 
@@ -623,17 +657,20 @@ class UrlDiscoveryService:
         launch_kwargs: dict[str, object] = {"headless": True}
         if self.settings.playwright_disable_automation_flags:
             launch_kwargs["args"] = ["--disable-blink-features=AutomationControlled"]
-        channel = self.settings.playwright_browser_channel.strip()
-        if channel and channel != "chromium":
-            launch_kwargs["channel"] = channel
+        launch_kwargs.update(launch_channel_kwargs(self.settings.playwright_browser_channel))
 
         try:
             norm_locale = normalize_bcp47_locale(locale)
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(**launch_kwargs)
+                tz_kwargs = (
+                    {"timezone_id": self.settings.default_timezone.strip()}
+                    if self.settings.default_timezone.strip()
+                    else {}
+                )
                 context = await browser.new_context(
                     locale=norm_locale,
-                    user_agent=self.SEARCH_USER_AGENT,
+                    **tz_kwargs,
                     extra_http_headers={"Accept-Language": accept_language_header(norm_locale)},
                     viewport={"width": 1360, "height": 900},
                 )
@@ -777,6 +814,9 @@ class UrlDiscoveryService:
                 r'https://www\.agoda\.com/[^"\'\s>]+/hotel/[^"\'\s>]+\.html',
                 r'/[^"\'\s>]+/hotel/[^"\'\s>]+\.html',
             ]
+        elif platform in {Platform.TRAVELOKA, Platform.TIKET}:
+            domain = re.escape(self.DOMAIN_MAP[platform])
+            patterns = [rf"https://www\.{domain}/(?:[a-z]{{2}}-[a-z]{{2}}/)?hotel/[a-z]+/[a-z0-9-]+-\d{{6,}}"]
 
         links: list[str] = []
         for pattern in patterns:
@@ -818,6 +858,9 @@ class UrlDiscoveryService:
 
         if platform == Platform.GOOGLE_HOTELS:
             return "/travel/search" in path
+
+        if platform in {Platform.TRAVELOKA, Platform.TIKET}:
+            return bool(self.OTA_HOTEL_PATH_RE.match(path))
 
         return False
 
@@ -899,7 +942,7 @@ class UrlDiscoveryService:
             query.update(
                 {
                     "checkIn": checkin,
-                    "los": "1",
+                    "los": str(_stay_nights(checkin, checkout)),
                     "adults": str(adults),
                     "children": str(children),
                     "rooms": "1",
@@ -918,11 +961,23 @@ class UrlDiscoveryService:
                     "children": str(children),
                     "hl": hl,
                     "gl": gl,
+                    **self._google_stay_params(checkin, checkout, currency),
                 }
             )
             return urlunparse(parsed._replace(query=urlencode(query, doseq=True)))
 
         return url
+
+    @staticmethod
+    def _google_stay_params(checkin: str, checkout: str, currency: str) -> dict[str, str]:
+        """curr + ts for Google Travel (it ignores checkin/checkout query keys)."""
+        from datetime import date
+
+        try:
+            ts = google_travel_ts(date.fromisoformat(checkin), date.fromisoformat(checkout), currency)
+        except ValueError:
+            return {"curr": currency.upper()}
+        return {"curr": currency.upper(), "ts": ts}
 
     def _dedupe(self, urls: list[str]) -> list[str]:
         seen: set[str] = set()
@@ -1021,7 +1076,8 @@ class UrlDiscoveryService:
         city: str,
         ranked: list[tuple[str, int]],
     ) -> list[tuple[str, int]]:
-        if not ranked:
+        if not ranked or platform in {Platform.TRAVELOKA, Platform.TIKET}:
+            # Bot-checked sites are only opened in the user's browser profile.
             return ranked
 
         target = f"{hotel_name} {city}".strip()
